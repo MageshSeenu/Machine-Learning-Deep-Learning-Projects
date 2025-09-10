@@ -1,0 +1,138 @@
+# -------------------------------------------------------
+# Sales Forecasting Engine (Simulated NielsenIQ Workflow)
+#Objective:
+"""Develop a machine learning pipeline to forecast weekly sales at the UPC-store level, 
+incorporating promotions, holidays, and historical sales trends. 
+The model uses both XGBoost and a PyTorch MLP to compare traditional tree-based and 
+deep learning approaches"""
+# -------------------------------------------------------
+
+import pandas as pd
+import numpy as np
+from xgboost import XGBRegressor
+from sklearn.metrics import mean_squared_error
+from sklearn.model_selection import train_test_split
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+# -------------------------------------------------------
+# Step 1: Simulate Rawdata from Oracle SQL (SIRVAL output)
+# -------------------------------------------------------
+"""
+SQL Connection
+import oracledb
+con-oracledb.connect('sirvalread/sirvalread_us@orasipnax.enterprsenet.org:!521/sirpanx1')#user name/pass hostname,port,service name
+c = con.cursor()    #con is the database connection object and cursor is pointer to execute sql queries
+c.arraysize=10000   #number of rows fetched per round trip from DB. Higher → fewer network trips.
+c.prefetchrows=1000 #rows fetched in advance. Improves speed for large datasets.
+Query1=pd.read_sql("""""",con=con)
+"""
+
+rawdata = pd.DataFrame({
+    'period': pd.date_range(start='2023-12-03', periods=20, freq='W-SUN'),
+    'upc': ['UPC_001'] * 20,
+    'store_number': ['Store_101'] * 20,
+    'price': np.random.uniform(5, 10, 20).round(2),
+    'quantity': np.random.randint(400, 600, 20),
+    'dollar_sales': np.random.randint(3000, 6000, 20),
+    'item_description': ['Toothpaste'] * 20,
+    'retailer_name': ['Retailer_A'] * 20
+})
+
+# -------------------------------------------------------
+# Step 2: Load Promotion File (CSV in real-world)
+# -------------------------------------------------------
+promo_file = pd.DataFrame({
+    'period': pd.date_range(start='2023-12-03', periods=20, freq='W-SUN'),
+    'upc': ['UPC_001'] * 20,
+    'promo_flag': np.random.choice([0, 1], size=20)
+})
+
+# -------------------------------------------------------
+# Step 3: Load Holiday File (Excel in real-world)
+# -------------------------------------------------------
+holiday_file = pd.DataFrame({
+    'period': pd.to_datetime(['2023-12-24', '2024-01-14', '2024-02-11']),
+    'holiday_flag': [1, 1, 1]
+})
+
+# -------------------------------------------------------
+# Step 4: Merge All Data
+# -------------------------------------------------------
+df = pd.merge(rawdata, promo_file, on=['period', 'upc'], how='left')
+df = pd.merge(df, holiday_file, on='period', how='left')
+df['promo_flag'] = df['promo_flag'].fillna(0).astype(int)
+df['holiday_flag'] = df['holiday_flag'].fillna(0).astype(int)
+
+# -------------------------------------------------------
+# Step 5: Feature Engineering (Lag, Rolling)
+# -------------------------------------------------------
+df = df.sort_values(['upc', 'period'])
+df['lag_1'] = df.groupby('upc')['quantity'].shift(1)
+df['rolling_mean_3'] = df.groupby('upc')['quantity'].shift(1).rolling(3).mean().reset_index(0, drop=True)
+df_model = df.dropna()
+
+# Features + Target
+X = df_model[['lag_1', 'rolling_mean_3', 'promo_flag', 'holiday_flag', 'price']]
+y = df_model['quantity']
+
+# -------------------------------------------------------
+# Step 6A: Train & Evaluate XGBoost Model
+# -------------------------------------------------------
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
+
+xgb_model = XGBRegressor()
+xgb_model.fit(X_train, y_train)
+
+y_pred_xgb = xgb_model.predict(X_test)
+rmse_xgb = mean_squared_error(y_test, y_pred_xgb, squared=False)
+print("XGBoost RMSE:", rmse_xgb)
+
+# -------------------------------------------------------
+# Step 6B: Train & Evaluate PyTorch MLP Model
+# -------------------------------------------------------
+
+# Convert to torch tensors
+X_tensor = torch.tensor(X.values, dtype=torch.float32)
+y_tensor = torch.tensor(y.values, dtype=torch.float32).view(-1, 1)
+
+# Train-test split manually
+train_size = int(0.8 * len(X_tensor))
+X_train_t, X_test_t = X_tensor[:train_size], X_tensor[train_size:]
+y_train_t, y_test_t = y_tensor[:train_size], y_tensor[train_size:]
+
+# Define MLP Model
+class MLP(nn.Module):
+    def __init__(self, input_dim):
+        super(MLP, self).__init__()
+        self.layers = nn.Sequential(
+            nn.Linear(input_dim, 32),
+            nn.ReLU(),
+            nn.Linear(32, 16),
+            nn.ReLU(),
+            nn.Linear(16, 1)
+        )
+    def forward(self, x):
+        return self.layers(x)
+
+mlp_model = MLP(X_train_t.shape[1])
+criterion = nn.MSELoss()
+optimizer = optim.Adam(mlp_model.parameters(), lr=0.01)
+
+# Training Loop
+epochs = 100
+for epoch in range(epochs):
+    mlp_model.train()
+    optimizer.zero_grad()
+    output = mlp_model(X_train_t)
+    loss = criterion(output, y_train_t)
+    loss.backward()
+    optimizer.step()
+
+# Evaluation
+mlp_model.eval()
+with torch.no_grad():
+    y_pred_mlp = mlp_model(X_test_t)
+    rmse_mlp = torch.sqrt(criterion(y_pred_mlp, y_test_t))
+print("PyTorch MLP RMSE:", rmse_mlp.item())
