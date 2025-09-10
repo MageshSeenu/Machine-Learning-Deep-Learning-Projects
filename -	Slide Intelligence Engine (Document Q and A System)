@@ -1,0 +1,136 @@
+# === Standard and third-party libraries ===
+
+import os  # Provides functions to interact with the operating system (e.g., file paths, file deletion).
+import faiss  # FAISS is Facebook's library for efficient similarity search on dense vectors (like embeddings).
+import streamlit as st  # Used to build the web interface (UI) of the app.
+from pptx import Presentation  # For extracting text content from PowerPoint (.pptx) files.
+import fitz  # PyMuPDF — used to read and extract text from PDF files.
+import docx  # Python-docx library — used to read and extract text from Word (.docx) files.
+from sentence_transformers import SentenceTransformer  # Loads pre-trained models to convert text into embeddings.
+import numpy as np  # Popular library for numerical operations, used here for embedding arrays.
+import tempfile  # Used to create temporary files on disk (needed for processing uploaded docs).
+
+# === Model Loading ===
+
+# Load embedding model (e.g., MiniLM) only once and cache it to avoid reloading on every interaction.
+@st.cache_resource
+def load_model():
+    return SentenceTransformer('all-MiniLM-L6-v2')  # Loads a small, fast transformer model for text embedding.
+
+# === Document Extraction Functions ===
+
+# Extract text from each slide of a PPTX file
+def extract_text_from_pptx(file_path):
+    prs = Presentation(file_path)  # Loads the PowerPoint file
+    data = []  # List to hold extracted text tuples
+    for i, slide in enumerate(prs.slides):  # Loop over each slide
+        text = ""  # Will collect text from all shapes in this slide
+        for shape in slide.shapes:
+            if hasattr(shape, "text"):  # Check if the shape has text content
+                text += shape.text + " "  # Append text with a space
+        if text.strip():  # Only save if there's actual text
+            data.append((os.path.basename(file_path), f"Slide {i+1}", text.strip()))  # (filename, slide number, text)
+    return data
+
+# Extract text from each page of a PDF file
+def extract_text_from_pdf(file_path):
+    doc = fitz.open(file_path)  # Open the PDF using PyMuPDF
+    data = []  # Store (filename, page, text) tuples
+    for i, page in enumerate(doc):  # Loop through each page
+        text = page.get_text()  # Extract all text from the page
+        if text.strip():  # If not empty
+            data.append((os.path.basename(file_path), f"Page {i+1}", text.strip()))
+    return data
+
+# Extract text from each paragraph of a DOCX file
+def extract_text_from_docx(file_path):
+    doc = docx.Document(file_path)  # Open the Word document
+    data = []  # Will store (filename, paragraph number, text)
+    for i, para in enumerate(doc.paragraphs):
+        if para.text.strip():  # If there's actual content in the paragraph
+            data.append((os.path.basename(file_path), f"Paragraph {i+1}", para.text.strip()))
+    return data
+
+# === Unified text extractor for any supported file ===
+
+def extract_text(file_path):
+    # Calls the correct extractor based on the file type
+    if file_path.endswith(".pptx"):
+        return extract_text_from_pptx(file_path)
+    elif file_path.endswith(".pdf"):
+        return extract_text_from_pdf(file_path)
+    elif file_path.endswith(".docx"):
+        return extract_text_from_docx(file_path)
+    return []  # If unsupported file type, return empty list
+
+# Build FAISS index
+def build_faiss_index(data, model):#This function prepares your data for semantic search using FAISS (Facebook AI Similarity Search).
+    texts = [d[2] for d in data] #Extracts just the text content from each tuple.
+    embeddings = model.encode(texts)#Converts all the texts into dense vector embeddings using the SentenceTransformer model.
+    dimension = embeddings.shape[1]#Finds the dimension size of the embeddings.For MiniLM, this will be 384
+    index = faiss.IndexFlatL2(dimension)#Creates a FAISS index that uses L2 (Euclidean) distance to compare embeddings
+    index.add(np.array(embeddings))#Adds all your document embeddings into the FAISS index so it can be searched.
+    return index, embeddings #The built FAISS index for searching,#The raw embedding vectors (can be used later if needed).
+
+# Perform semantic search
+def search(query, data, model, index, k=3):
+#Query: User's natural language question (e.g., "What is deep learning?")
+#data: Same data used to build index: list of (filename, location, text)
+#model: Sentence transformer model
+#index: The FAISS index built before
+#k: Number of top results to return (default 3)
+    query_vec = model.encode([query]) #Encodes the question into a vector embedding using the same model.Note: Wrapped in a list because the model expects a list of strings.
+    D, I = index.search(np.array(query_vec), k)#This searches the FAISS index using the query embedding.#I: Indices of the top-k most similar entries in your data#D: Distances of those results (lower = more similar).
+    results = []#Prepares a list to store the top matching answers.
+    for idx in I[0]:#Loops over the matched indices (I[0]) and pulls the corresponding text, location, and filename from the original data.
+        filename, location, text = data[idx]
+        results.append((filename, location, text))
+    return results#Gives back a list of best-matching document chunks like:
+
+# Streamlit UI
+def main():
+    st.set_page_config(page_title="📄 Semantic Document Q&A", layout="wide")#set_page_config: Sets the title and layout of your web app.
+    st.title("📄 Semantic Search Q&A across PPTX, PDF, DOCX")#st.title(): Displays a large title at the top of the app.
+
+
+    uploaded_files = st.file_uploader("Upload PPTX / PDF / DOCX files", type=["pptx", "pdf", "docx"], accept_multiple_files=True)#Allows the user to upload multiple files of types .pptx, .pdf, and .docx.
+    
+    if uploaded_files:#Ensures something has actually been uploaded.
+        all_data = [] #This will store all the extracted text in this format:[(filename, location (e.g., page/slide), content), ...]
+        for uploaded_file in uploaded_files:#Looping over each uploaded file (PDF/DOCX/PPTX).
+            with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(uploaded_file.name)[-1]) as temp_file:
+                temp_file.write(uploaded_file.read())
+                temp_file_path = temp_file.name
+#Creates a temp file on disk with the correct file extension.
+#Why? Python libraries that read PDFs or PPTs usually need a file path, not a file-like object.
+            extracted = extract_text(temp_file_path)
+            #Identifies file type (based on extension),Reads and extracts the textual content,Returns a list of chunks: [(filename, page/slide, text), ...]
+            all_data.extend(extracted)#Appends all extracted tuples into the all_data list.
+            os.unlink(temp_file_path)#Deletes the temp file after processing to avoid clutter or storage issues.
+
+        if not all_data:#If text extraction failed or returned empty results, show a warning and stop execution.
+            st.warning("No readable content found in uploaded files.")
+            return
+
+        model = load_model()
+        index, _ = build_faiss_index(all_data, model)
+        #load_model() loads the sentence embedding model (like MiniLM).build_faiss_index() converts all your text into vectors and builds a FAISS index for fast similarity search.
+
+        question = st.text_input("Ask your question about the uploaded documents:")#Text box for the user to enter a natural language query.
+        top_k = st.slider("Number of results to show", 1, 5, 3)#top_k = st.slider("Number of results to show", 1, 5, 3)
+
+        if question:#Only proceed if the user has typed a question.
+            results = search(question, all_data, model, index, top_k)
+            #Calls your search() function:Encodes question:Searches FAISS:Returns top-k most relevant text chunk
+            st.subheader("Top Matches:")
+            #For each result:Shows filename and location (like Slide 3 or Page 2)
+            #Shows the matching text content
+            #Adds a horizontal separator
+            for filename, location, text in results:
+                st.markdown(f"**📌 {filename} – {location}**")
+                st.write(text)
+                st.markdown("---")
+
+if __name__ == "__main__":
+    main()
+##This ensures the app runs only when the file is executed (not when imported elsewhere).
